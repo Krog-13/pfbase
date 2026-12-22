@@ -59,6 +59,7 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'pfbase.system.admin_timezone.AdminTimezoneMiddleware',
     'pfbase.system.audit_context.DatabaseAuditMiddleware',
     'pfbase.system.authentication.AccountSessionMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
@@ -119,7 +120,9 @@ AUTH_PASSWORD_VALIDATORS = [
 
 LANGUAGE_CODE = 'en'
 
-TIME_ZONE = 'Asia/Almaty'
+#TIME_ZONE = 'Asia/Almaty'
+TIME_ZONE = 'UTC'
+ADMIN_TIME_ZONE = 'Asia/Almaty'
 
 USE_I18N = False
 

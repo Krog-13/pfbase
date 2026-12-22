@@ -7,7 +7,10 @@ from django.contrib.auth.admin import UserAdmin, GroupAdmin as BaseGroupAdmin
 from django.contrib import admin
 from .models.security import SecurityEvent
 from .forms import OperatorUserCreationForm
+from .operator_role import IB_OPERATOR_GROUP
 from django.core.exceptions import PermissionDenied
+from django.db.models import OuterRef, Subquery, Value
+from django.db.models.functions import Concat, Trim
 
 
 # Admin for System
@@ -116,7 +119,7 @@ class CustomUserAdmin(UserAdmin):
         return super()._add_view(request, form_url, extra_context)
 
     def change_view(self, request, object_id, form_url='', extra_context=None):
-        if request.user.is_ib_operator:
+        if request.user.is_ib_operator and request.method not in {'GET', 'HEAD', 'OPTIONS'}:
             raise PermissionDenied('Updating existing users is not allowed.')
         return super().change_view(request, object_id, form_url, extra_context)
 
@@ -126,6 +129,8 @@ class CustomUserAdmin(UserAdmin):
         return super().response_add(request, obj, post_url_continue)
 
     def has_change_permission(self, request, obj=None):
+        if request.user.is_ib_operator:
+            return False
         return (super().has_change_permission(request, obj)
                 and request.user.has_perm('pfbase.manage_account_security')
                 and (obj is None or not obj.is_superuser or request.user.is_superuser))
@@ -165,11 +170,41 @@ class GroupAdmin(BaseGroupAdmin):
 
 @admin.register(SecurityEvent)
 class SecurityEventAdmin(admin.ModelAdmin):
-    list_display = ('created_at', 'event', 'object_type', 'object_id', 'subject_id', 'actor_id', 'result', 'reason')
+    list_display = ('created_at', 'event', 'object_type', 'object_id', 'subject_id', 'subject_full_name',
+                    'actor_id', 'actor_full_name', 'result', 'reason')
     list_filter = ('event', 'object_type', 'result')
     search_fields = ('=actor_id', '=subject_id', '=object_id', 'object_type')
-    readonly_fields = ('created_at', 'user', 'subject_id', 'actor_id', 'event', 'result', 'reason', 'address',
+    readonly_fields = ('created_at', 'user', 'subject_id', 'subject_full_name', 'actor_id', 'actor_full_name',
+                       'event', 'result', 'reason', 'address',
                        'object_type', 'object_id', 'changed_fields', 'object_context')
+
+    def get_queryset(self, request):
+        names = User.objects.annotate(
+            full_name=Trim(Concat('first_name', Value(' '), 'last_name')),
+        )
+        return super().get_queryset(request).annotate(
+            _actor_full_name=Subquery(names.filter(pk=OuterRef('actor_id')).values('full_name')[:1]),
+            _subject_full_name=Subquery(names.filter(pk=OuterRef('subject_id')).values('full_name')[:1]),
+        )
+
+    @admin.display(description='Actor full name', empty_value='—')
+    def actor_full_name(self, obj):
+        return obj._actor_full_name or None
+
+    @admin.display(description='Subject full name', empty_value='—')
+    def subject_full_name(self, obj):
+        return obj._subject_full_name or None
+
+    def has_module_permission(self, request):
+        return self.has_view_permission(request)
+
+    def has_view_permission(self, request, obj=None):
+        return (
+            request.user.is_active
+            and request.user.is_staff
+            and request.user.groups.filter(name=IB_OPERATOR_GROUP).exists()
+            and super().has_view_permission(request, obj)
+        )
 
     def has_add_permission(self, request):
         return False
