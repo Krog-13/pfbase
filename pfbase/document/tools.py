@@ -1,3 +1,6 @@
+from datetime import datetime, time, timedelta
+
+from django.conf import settings
 from django.utils import timezone
 
 from pfbase.dictionary.models import Elements
@@ -15,7 +18,7 @@ from .common import record_field
 
 
 class RecordService:
-    def __init__(self, filters=dict(), params=None):
+    def __init__(self, filters=dict(), params=None, header=True):
         self.filters = filters
         self.params = params
         self.document_code = filters.get("document_code")
@@ -24,6 +27,7 @@ class RecordService:
         self.stock_headers = []
         self.indicator_filters = {}
         self.indicators_code_list = []
+        self.header = header
 
     def set_params(self):
         stock_filters = {}
@@ -72,6 +76,8 @@ class RecordService:
                 records = records.filter(organization_id__in=organization_ids)
             elif key == "STATUS_ID":
                 records = records.filter(current_status_id=int(value))
+            elif key == "ORDER_ID":
+                records = records.filter(id__gt=int(value))
         return records
 
     def filter_by_indicator(self, records):
@@ -89,12 +95,34 @@ class RecordService:
             if not field or not raw_value:
                 continue
             value = self._coerce_value(indicator, raw_value)
+            if indicator.type_value == "date" and not indicator.is_multiple:
+                start, end = self._date_bounds(value)
+                matching_values = RecordIndicatorValues.objects.filter(
+                    record_id=OuterRef("pk"), indicator_id=indicator.pk,
+                    **{f"{field}__gte": start, f"{field}__lt": end})
+                records = records.filter(Exists(matching_values))
+                continue
             lookup = self._define_lookup(indicator, value)
             matching_values = RecordIndicatorValues.objects.filter(
                 record_id=OuterRef("pk"), indicator_id=indicator.pk,
                 **{f"{field}__{lookup}": value})
             records = records.filter(Exists(matching_values))
         return records
+
+    @staticmethod
+    def _date_bounds(value):
+        """Inclusive local calendar dates as a half-open datetime interval."""
+        dates = value if isinstance(value, list) else [value]
+        if len(dates) not in (1, 2):
+            raise ValueError("Expected a date or two comma-separated dates")
+        start_date = datetime.strptime(dates[0].strip(), "%Y-%m-%d").date()
+        end_date = datetime.strptime(dates[-1].strip(), "%Y-%m-%d").date()
+        start = datetime.combine(start_date, time.min)
+        end = datetime.combine(end_date + timedelta(days=1), time.min)
+        if settings.USE_TZ:
+            start = timezone.make_aware(start)
+            end = timezone.make_aware(end)
+        return start, end
 
     @staticmethod
     def _define_lookup(indicator, value):
@@ -125,8 +153,9 @@ class RecordService:
     def resolve_indicator_codes(self):
         """Separate stock headers and return requested indicators, defaulting to all."""
         out = []
-        indicator_codes = self.indicators_code[0].split(",")
+        indicator_codes = self.indicators_code
         if indicator_codes:
+            indicator_codes = self.indicators_code[0].split(",")
             for code in indicator_codes:
                 if code in STOCK_HEADER_KEYS:
                     self.stock_headers.append(code)
@@ -180,7 +209,8 @@ class RecordService:
             ts = TableService(queryset)
             table = ts.construction_table(self.document_code,
                                           self.indicators_code_list,
-                                          self.stock_headers)
+                                          self.stock_headers,
+                                          self.header)
             return table
         except ValueError:
             return {"message": "Error by build table"}
@@ -199,8 +229,9 @@ class TableService:
         self.queryset = queryset
         self.lang = "ru"
 
-    def construction_table(self, dcm_code, idc_code, stock_headers):
-        header = self.set_header(dcm_code, idc_code, stock_headers)
+    def construction_table(self, dcm_code, idc_code, stock_headers, header):
+        if header:
+            header = self.set_header(dcm_code, idc_code, stock_headers)
         body = self.set_body(idc_code)
         return {"header": header, "body": body}
 
@@ -297,6 +328,7 @@ class TableService:
         return header
 
     def set_body(self, idc_code):
+        references = self._load_references(idc_code)
         status_ids = {
             record.current_status_id
             for record in self.queryset
@@ -312,7 +344,7 @@ class TableService:
                 value.indicator.code: value
                 for value in record.prefetched_values}
             values = {
-                code: self.serialize_value(values_by_code.get(code))
+                code: self.serialize_value(values_by_code.get(code), references)
                 for code in idc_code}
             current_status = statuses.get(record.current_status_id)
             status = None
@@ -329,10 +361,34 @@ class TableService:
                 "number": record.number,
                 "date": self._format_local_datetime(record.date),
                 "created_at": self._format_local_datetime(record.created_at),
+                "updated_at": self._format_local_datetime(record.updated_at),
                 "author": author_name,
                 "status": status,
                 "values": values})
         return body
+
+    def _load_references(self, idc_code):
+        """Load each reference kind once rather than querying for every cell."""
+        reference_fields = {
+            "dct": (Elements, "short_name"),
+            "dcm": (Records, "number"),
+            "list": (ListValues, "short_name"),
+            "org": (Organization, "short_name"),
+        }
+        ids_by_kind = {kind: set() for kind in reference_fields}
+        requested_codes = set(idc_code)
+        for record in self.queryset:
+            for value in record.prefetched_values:
+                indicator = value.indicator
+                if (indicator.code in requested_codes and not indicator.is_multiple
+                        and indicator.type_value in ids_by_kind
+                        and value.value_reference is not None):
+                    ids_by_kind[indicator.type_value].add(value.value_reference)
+        return {
+            kind: dict(model.objects.filter(pk__in=ids_by_kind[kind]).values_list("pk", field))
+            if ids_by_kind[kind] else {}
+            for kind, (model, field) in reference_fields.items()
+        }
 
     @staticmethod
     def _format_local_datetime(value):
@@ -343,7 +399,7 @@ class TableService:
         return value.strftime("%Y-%m-%d %H:%M")
 
     @staticmethod
-    def serialize_value(value):
+    def serialize_value(value, references=None):
         if not value:
             return None
         kind = value.indicator.type_value
@@ -351,10 +407,26 @@ class TableService:
             if kind in ("dct", "dcm", "list", "user", "org", "list_integers", "list_string"):
                 return value.value_array_int
             return value.value_array_str
+        if references is not None and kind in references:
+            names = references[kind]
+            reference_id = value.value_reference
+            if kind == "dct":
+                name = names.get(reference_id)
+                return name if name is not None else {"ru": "", "kk": "", "en": ""}
+            if kind == "org":
+                return names.get(reference_id)
+            if reference_id not in names:
+                model = Records if kind == "dcm" else ListValues
+                raise model.DoesNotExist(f"{model.__name__} matching query does not exist.")
+            return names[reference_id]
         if kind == "dct":
-            short_name = Elements.objects.values_list("short_name", flat=True).get(
-                id=value.value_reference)
-            return short_name
+            short_name = (
+                Elements.objects
+                .filter(id=value.value_reference)
+                .values_list("short_name", flat=True)
+                .first()
+            )
+            return short_name if short_name is not None else {"ru": "", "kk": "", "en": ""}
         elif kind == "dcm":
             short_name = Records.objects.values_list("number", flat=True).get(
                 id=value.value_reference)
