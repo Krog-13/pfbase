@@ -385,8 +385,6 @@ class ExcelUpload:
     def _check(self):
         if self.excel_file.name.endswith(".xlsx"):
             self.dct_code = self.excel_file.name[:-5].split("_", 1)[1]
-            print(self.dct_code)
-
         self.workbook = openpyxl.load_workbook(self.excel_file, data_only=True)
         if self.dct_code and self.workbook.active.title == "PF":
             self.dct_id = Dictionaries.objects.getByCode(code=self.dct_code)
@@ -499,7 +497,7 @@ def upload_file(uploaded_file):
             workbook = openpyxl.load_workbook(uploaded_file, data_only=True)
             if 'PF' not in workbook.sheetnames:
                 raise Exception("Sheet 'PF' not found in the file")
-            
+
             sheet = workbook['PF']
             headers = [cell for cell in next(sheet.iter_rows(min_row=1, max_row=1, values_only=True)) if
                        cell is not None]
@@ -525,7 +523,7 @@ def upload_file(uploaded_file):
                         except:
                             continue
                 if "ORGANIZATION.CODE" in headers:
-                    org_code = row_data.get("ORGANIZATION.CODE").strip()            
+                    org_code = row_data.get("ORGANIZATION.CODE").strip()
                     if org_code:
                         organization_id = organization.Organization.objects.getByCode(org_code)
 
@@ -539,19 +537,19 @@ def upload_file(uploaded_file):
                             short_name['en'] = ""
                         if short_name['ru'] is None:
                             short_name['ru'] = ""
-                
+
                 raw_code_el = row_data.get("CODE(pk)")
                 if raw_code_el:
-                    code_el = str(raw_code_el).strip()             
+                    code_el = str(raw_code_el).strip()
                     try:
                         check_element = Elements.objects.filter(code=code_el).first()
                         if check_element:
                             # if Element exists -> update
                             element = check_element
-                            code_el = None 
+                            code_el = None
                     except Elements.DoesNotExist:
                         code_el = row_data.get("CODE(pk)").strip()
-                        
+
                 if code_el is None and not element:
                     continue
 
